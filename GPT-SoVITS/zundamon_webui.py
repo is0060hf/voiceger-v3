@@ -57,8 +57,14 @@ import streamlit as st
 import tempfile
 import os
 import soundfile as sf
-import tkinter as tk
-from tkinter import filedialog
+try:
+    import tkinter as tk
+    from tkinter import filedialog
+    TKINTER_AVAILABLE = True
+except ImportError:
+    TKINTER_AVAILABLE = False
+    tk = None
+    filedialog = None
 import threading
 from pathlib import Path
 
@@ -79,6 +85,10 @@ except Exception:
 # 设置环境变量和编码
 os.environ['PYTHONIOENCODING'] = 'utf-8'
 
+# MPSデバイスでFFTなどの操作がサポートされていない場合のフォールバック設定
+# Apple SiliconでRVCを使用する際に必要
+os.environ['PYTORCH_ENABLE_MPS_FALLBACK'] = '1'
+
 # 重新配置标准输出编码
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
@@ -92,11 +102,28 @@ sys.path.insert(0, current_dir)
 
 sys.path.append(os.path.join(current_dir, 'GPT_SoVITS'))
 
-from AR.modules.activation import MhaPatched, disable_mha_patch
+# AR.modules.activationのインポートを条件付きにする（Phase 1機能のテスト時は不要）
+try:
+    from AR.modules.activation import MhaPatched, disable_mha_patch
+    AR_MODULES_AVAILABLE = True
+except ImportError:
+    AR_MODULES_AVAILABLE = False
+    def disable_mha_patch():
+        pass
 
 # Import your inference functions and required packages (adjust import paths as needed)
-from tools.i18n.i18n import I18nAuto
-from GPT_SoVITS.inference_webui import change_gpt_weights, change_sovits_weights, get_tts_wav
+# TTS機能のインポートを条件付きにする（Phase 1機能のテスト時は不要）
+try:
+    from tools.i18n.i18n import I18nAuto
+    from GPT_SoVITS.inference_webui import change_gpt_weights, change_sovits_weights, get_tts_wav
+    TTS_AVAILABLE = True
+except ImportError as e:
+    TTS_AVAILABLE = False
+    I18nAuto = None
+    change_gpt_weights = None
+    change_sovits_weights = None
+    get_tts_wav = None
+    print(f"TTS modules not available: {e}")
 
 # ====== RVC Voice Conversion Related Imports ======
 # Add RVC path
@@ -402,8 +429,13 @@ def set_background_image():
 # ====== 作业文件夹设置 ======
 def get_work_directory():
     """获取或创建用户作业文件夹"""
-    # 使用 AppData\Local\voiceger 作为作业文件夹
-    work_dir = os.path.join(os.getenv('LOCALAPPDATA'), 'voiceger')
+    # macOS/Linux用のパスを設定
+    if sys.platform == 'darwin':  # macOS
+        work_dir = os.path.join(os.path.expanduser('~'), 'Library', 'Application Support', 'voiceger')
+    elif sys.platform == 'linux':
+        work_dir = os.path.join(os.path.expanduser('~'), '.local', 'share', 'voiceger')
+    else:  # Windows
+        work_dir = os.path.join(os.getenv('LOCALAPPDATA', ''), 'voiceger')
     
     # 创建必要的子目录
     subdirs = ['temp', 'output', 'cache']
@@ -435,8 +467,9 @@ OUTPUT_DIR = os.path.join(WORK_DIR, 'output')
 CACHE_DIR = os.path.join(WORK_DIR, 'cache')
 
 # 模型文件路径保持从安装目录读取（只读）
-GPT_MODEL_PATH = os.path.join(current_dir, 'GPT_weights_v2', 'zudamon_style_1-e15.ckpt')
-SOVITS_MODEL_PATH = os.path.join(current_dir, 'SoVITS_weights_v2', 'zudamon_style_1_e8_s96.pth')
+# Zundamonモデルはzundamon_GPT-SoVITSディレクトリ内にある
+GPT_MODEL_PATH = os.path.join(current_dir, 'zundamon_GPT-SoVITS', 'GPT_weights_v2', 'zudamon_style_1-e15.ckpt')
+SOVITS_MODEL_PATH = os.path.join(current_dir, 'zundamon_GPT-SoVITS', 'SoVITS_weights_v2', 'zudamon_style_1_e8_s96.pth')
 
 @contextmanager
 def safe_temp_file(suffix="", content="", encoding='utf-8'):
@@ -559,6 +592,9 @@ def generate_filename(input_text):
 
 # Define the inference function
 def synthesize(GPT_model_path, SoVITS_model_path, ref_audio_path, ref_text_path, ref_language, target_text_path, target_language, output_path):
+    if not TTS_AVAILABLE:
+        raise RuntimeError("TTS機能は利用できません。")
+    
     # Read reference text
     with open(ref_text_path, 'r', encoding='utf-8') as file:
         ref_text = file.read()
@@ -568,7 +604,19 @@ def synthesize(GPT_model_path, SoVITS_model_path, ref_audio_path, ref_text_path,
         target_text = file.read()
 
     # Change model weights & generate audio under patched MHA
-    with MhaPatched():
+    if AR_MODULES_AVAILABLE:
+        with MhaPatched():
+            change_gpt_weights(gpt_path=GPT_model_path)
+            change_sovits_weights(sovits_path=SOVITS_MODEL_PATH)
+            result_list = list(get_tts_wav(
+                ref_wav_path=ref_audio_path, 
+                prompt_text=ref_text, 
+                prompt_language=ref_language, 
+                text=target_text, 
+                text_language=target_language, 
+                top_p=1, temperature=1
+            ))
+    else:
         change_gpt_weights(gpt_path=GPT_model_path)
         change_sovits_weights(sovits_path=SOVITS_MODEL_PATH)
         result_list = list(get_tts_wav(
@@ -605,6 +653,15 @@ def synthesize(GPT_model_path, SoVITS_model_path, ref_audio_path, ref_text_path,
             raise
 
 def save_audio_to_file(audio_bytes, input_text, default_filename=None):
+    if not TKINTER_AVAILABLE:
+        # tkinterが利用できない場合は、Streamlitのダウンロード機能を使用
+        st.download_button(
+            label="Download Audio",
+            data=audio_bytes,
+            file_name=default_filename or "audio.wav",
+            mime="audio/wav"
+        )
+        return
 
     if default_filename is None:
         default_filename = generate_filename(input_text)
@@ -695,189 +752,193 @@ if "save_success" not in st.session_state:
 tabs = st.tabs(["TTS", "Voice Conversion"])
 with tabs[0]:
     # TTS Module
-    st.markdown("<h1 style='text-align: center;'>Voiceger</h1>", unsafe_allow_html=True)
-    st.markdown("<hr>", unsafe_allow_html=True)
-    
-    # # 显示工作目录信息
-    # with st.expander("📁 Work Directory Information", expanded=False):
-    #     st.info(f"**Work Directory:** `{WORK_DIR}`")
-    #     st.info(f"**Temp Directory:** `{TEMP_DIR}`")
-    #     st.info(f"**Output Directory:** `{OUTPUT_DIR}`")
-    #     st.text("The application uses a separate work directory to avoid permission issues.")
+    if not TTS_AVAILABLE:
+        st.warning("⚠️ TTS機能は現在利用できません。必要な依存関係がインストールされていません。")
+        st.info("Phase 1機能（Melodyne風音声編集）のテストは「Voice Conversion」タブで実施してください。")
+    else:
+        st.markdown("<h1 style='text-align: center;'>Voiceger</h1>", unsafe_allow_html=True)
+        st.markdown("<hr>", unsafe_allow_html=True)
         
-    #     # 添加清理按钮
-    #     if st.button("🗑️ Clean Old Files"):
-    #         clean_old_files()
-    #         st.success("Old files cleaned successfully!")
-    
-    st.markdown("To generate speech, enter text, select the corresponding languages, and click the **Generate Speech** button.")
-
-    # First row: Reference Audio File and Target Text (side by side)
-    col1, col2 = st.columns(2)
-
-    with col1:
-        st.markdown("### Step1 Select Emotion")
-
-        PRESET_REF_AUDIOS = {
-            "Neutral": "reference_audios/01_ref_emoNormal026.wav",
-            "Sweet": "reference_audios/02_ref_emoAma026.wav",
-            "Snippy": "reference_audios/03_ref_emoTsun026.wav",
-            "Sexy": "reference_audios/04_ref_emoSexy026.wav",
-            "Whispering": "reference_audios/05_ref_emoSasa026.wav",
-            "Murmuring": "reference_audios/06_ref_emoMurmur026.wav",
-            "Exhausted": "reference_audios/07_ref_emoHero026.wav",
-            "Sobbing": "reference_audios/08_ref_emoSobbing026.wav"
-        }
-
-        # 如果已经生成过音频，使用之前的选择作为默认值
-        default_emotion_index = 0
-        if st.session_state.generation_completed and st.session_state.last_selected_emotion:
-            try:
-                default_emotion_index = list(PRESET_REF_AUDIOS.keys()).index(st.session_state.last_selected_emotion)
-            except ValueError:
-                default_emotion_index = 0
-
-        selected_emotion = st.selectbox("Select an Emotion Voice", 
-                                        list(PRESET_REF_AUDIOS.keys()),
-                                        index=default_emotion_index)
+        # # 显示工作目录信息
+        # with st.expander("📁 Work Directory Information", expanded=False):
+        #     st.info(f"**Work Directory:** `{WORK_DIR}`")
+        #     st.info(f"**Temp Directory:** `{TEMP_DIR}`")
+        #     st.info(f"**Output Directory:** `{OUTPUT_DIR}`")
+        #     st.text("The application uses a separate work directory to avoid permission issues.")
+            
+        #     # 添加清理按钮
+        #     if st.button("🗑️ Clean Old Files"):
+        #         clean_old_files()
+        #         st.success("Old files cleaned successfully!")
         
-        # 确保参考音频路径是相对于安装目录的
-        ref_audio_path = os.path.join(current_dir, PRESET_REF_AUDIOS[selected_emotion])
+        st.markdown("To generate speech, enter text, select the corresponding languages, and click the **Generate Speech** button.")
 
-        # Reference Text
-        ref_text_input = "私はいつもミネラルウォーターを持ち歩いています。"
-        st.markdown("#### Reference Text")
-        st.text_input("Reference Text", value=ref_text_input, disabled=True, label_visibility="collapsed")
+        # First row: Reference Audio File and Target Text (side by side)
+        col1, col2 = st.columns(2)
 
-        if os.path.exists(ref_audio_path):
-            with open(ref_audio_path, "rb") as audio_file:
-                audio_bytes = audio_file.read()
-            st.audio(audio_bytes, format="audio/wav")
-        else:
-            st.warning(f"Audio file not found: {ref_audio_path}")
+        with col1:
+            st.markdown("### Step1 Select Emotion")
 
-    with col2:
-        st.markdown("### Step2: Generate Voice")
+            PRESET_REF_AUDIOS = {
+                "Neutral": "reference_audios/01_ref_emoNormal026.wav",
+                "Sweet": "reference_audios/02_ref_emoAma026.wav",
+                "Snippy": "reference_audios/03_ref_emoTsun026.wav",
+                "Sexy": "reference_audios/04_ref_emoSexy026.wav",
+                "Whispering": "reference_audios/05_ref_emoSasa026.wav",
+                "Murmuring": "reference_audios/06_ref_emoMurmur026.wav",
+                "Exhausted": "reference_audios/07_ref_emoHero026.wav",
+                "Sobbing": "reference_audios/08_ref_emoSobbing026.wav"
+            }
 
-        # 选择语言
-        language_options = [
-            "Chinese", "English", "Japanese", "Cantonese", "Korean",
-            "Chinese-English Mixed", "Japanese-English Mixed", 
-            "Cantonese-English Mixed", "Korean-English Mixed"
-        ]
-        
-        default_language_index = 0
-        if st.session_state.generation_completed and st.session_state.last_target_language:
-            try:
-                default_language_index = language_options.index(st.session_state.last_target_language)
-            except ValueError:
-                default_language_index = 0
+            # 如果已经生成过音频，使用之前的选择作为默认值
+            default_emotion_index = 0
+            if st.session_state.generation_completed and st.session_state.last_selected_emotion:
+                try:
+                    default_emotion_index = list(PRESET_REF_AUDIOS.keys()).index(st.session_state.last_selected_emotion)
+                except ValueError:
+                    default_emotion_index = 0
 
-        target_language = st.selectbox("Target Language", 
-                                       language_options,
-                                       index=default_language_index)
+            selected_emotion = st.selectbox("Select an Emotion Voice", 
+                                            list(PRESET_REF_AUDIOS.keys()),
+                                            index=default_emotion_index)
+            
+            # 确保参考音频路径是相对于安装目录的
+            ref_audio_path = os.path.join(current_dir, PRESET_REF_AUDIOS[selected_emotion])
 
-        # 目标文本输入
-        default_text = "Please enter the text content to generate speech"
-        if st.session_state.generation_completed and st.session_state.last_generated_text:
-            default_text = st.session_state.last_generated_text
-
-        target_text_input = st.text_area("Enter the text you want the voice to say:",
-                                        value=default_text,
-                                        height=118)
-
-        # 生成按钮
-        st.markdown("<div style='text-align: right;'>", unsafe_allow_html=True)
-        generate_button = st.button("Generate Speech")
-        st.markdown("</div>", unsafe_allow_html=True)
-
-    # 处理生成按钮点击
-    if generate_button:
-        # 重置状态
-        st.session_state.show_success_message = False
-        st.session_state.is_generating = True
-        st.session_state.save_result = ""
-        
-        try:
-            # 固定的参考文本
+            # Reference Text
             ref_text_input = "私はいつもミネラルウォーターを持ち歩いています。"
-            ref_language = "Japanese"
+            st.markdown("#### Reference Text")
+            st.text_input("Reference Text", value=ref_text_input, disabled=True, label_visibility="collapsed")
 
-            # 使用作业目录创建临时文件
-            with safe_temp_file(suffix=".txt", content=ref_text_input) as tmp_ref_text_path, \
-                 safe_temp_file(suffix=".txt", content=target_text_input) as tmp_target_text_path, \
-                 safe_temp_dir() as tmp_output_dir:
-                
-                # 推理调用
-                output_wav_path = synthesize(
-                    GPT_MODEL_PATH, SOVITS_MODEL_PATH, ref_audio_path, 
-                    tmp_ref_text_path, ref_language,
-                    tmp_target_text_path, target_language, 
-                    tmp_output_dir
-                )
-                
-                # 检查输出并读取到内存
-                if output_wav_path and os.path.exists(output_wav_path):
-                    with open(output_wav_path, "rb") as f:
-                        st.session_state.audio_bytes = f.read()
+            if os.path.exists(ref_audio_path):
+                with open(ref_audio_path, "rb") as audio_file:
+                    audio_bytes = audio_file.read()
+                st.audio(audio_bytes, format="audio/wav")
+            else:
+                st.warning(f"Audio file not found: {ref_audio_path}")
+
+        with col2:
+            st.markdown("### Step2: Generate Voice")
+
+            # 选择语言
+            language_options = [
+                "Chinese", "English", "Japanese", "Cantonese", "Korean",
+                "Chinese-English Mixed", "Japanese-English Mixed", 
+                "Cantonese-English Mixed", "Korean-English Mixed"
+            ]
+            
+            default_language_index = 0
+            if st.session_state.generation_completed and st.session_state.last_target_language:
+                try:
+                    default_language_index = language_options.index(st.session_state.last_target_language)
+                except ValueError:
+                    default_language_index = 0
+
+            target_language = st.selectbox("Target Language", 
+                                           language_options,
+                                           index=default_language_index)
+
+            # 目标文本输入
+            default_text = "Please enter the text content to generate speech"
+            if st.session_state.generation_completed and st.session_state.last_generated_text:
+                default_text = st.session_state.last_generated_text
+
+            target_text_input = st.text_area("Enter the text you want the voice to say:",
+                                            value=default_text,
+                                            height=118)
+
+            # 生成按钮
+            st.markdown("<div style='text-align: right;'>", unsafe_allow_html=True)
+            generate_button = st.button("Generate Speech")
+            st.markdown("</div>", unsafe_allow_html=True)
+
+        # 处理生成按钮点击
+        if generate_button and TTS_AVAILABLE:
+            # 重置状态
+            st.session_state.show_success_message = False
+            st.session_state.is_generating = True
+            st.session_state.save_result = ""
+            
+            try:
+                # 固定的参考文本
+                ref_text_input = "私はいつもミネラルウォーターを持ち歩いています。"
+                ref_language = "Japanese"
+
+                # 使用作业目录创建临时文件
+                with safe_temp_file(suffix=".txt", content=ref_text_input) as tmp_ref_text_path, \
+                     safe_temp_file(suffix=".txt", content=target_text_input) as tmp_target_text_path, \
+                     safe_temp_dir() as tmp_output_dir:
                     
-                    # 保存状态
-                    st.session_state.last_generated_text = target_text_input
-                    st.session_state.last_selected_emotion = selected_emotion
-                    st.session_state.last_target_language = target_language
-                    st.session_state.generation_completed = True
-                    st.session_state.show_success_message = True
-                    st.session_state.is_generating = False
+                    # 推理调用
+                    output_wav_path = synthesize(
+                        GPT_MODEL_PATH, SOVITS_MODEL_PATH, ref_audio_path, 
+                        tmp_ref_text_path, ref_language,
+                        tmp_target_text_path, target_language, 
+                        tmp_output_dir
+                    )
                     
-                    print("Audio generation completed successfully")
-                else:
-                    st.session_state.is_generating = False
-                    st.error("Failed to generate audio. Please check model configuration or logs.")
+                    # 检查输出并读取到内存
+                    if output_wav_path and os.path.exists(output_wav_path):
+                        with open(output_wav_path, "rb") as f:
+                            st.session_state.audio_bytes = f.read()
+                        
+                        # 保存状态
+                        st.session_state.last_generated_text = target_text_input
+                        st.session_state.last_selected_emotion = selected_emotion
+                        st.session_state.last_target_language = target_language
+                        st.session_state.generation_completed = True
+                        st.session_state.show_success_message = True
+                        st.session_state.is_generating = False
+                        
+                        print("Audio generation completed successfully")
+                    else:
+                        st.session_state.is_generating = False
+                        st.error("Failed to generate audio. Please check model configuration or logs.")
 
-        except Exception as e:
-            st.session_state.is_generating = False
-            st.error(f"An error occurred during inference: {e}")
-            import traceback
-            st.error("Error! See logs")
-            print(traceback.format_exc())
+            except Exception as e:
+                st.session_state.is_generating = False
+                st.error(f"An error occurred during inference: {e}")
+                import traceback
+                st.error("Error! See logs")
+                print(traceback.format_exc())
 
-    # 显示状态信息
-    if st.session_state.is_generating:
-        st.info("Generating speech, please wait...")
-    elif st.session_state.show_success_message:
-        st.success("Speech generated successfully!")
+        # 显示状态信息
+        if st.session_state.is_generating:
+            st.info("Generating speech, please wait...")
+        elif st.session_state.show_success_message:
+            st.success("Speech generated successfully!")
 
-    # 显示保存结果
-    if st.session_state.save_result:
-        if st.session_state.save_success:
-            st.success(st.session_state.save_result)
-        else:
-            st.warning(st.session_state.save_result)
+        # 显示保存结果
+        if st.session_state.save_result:
+            if st.session_state.save_success:
+                st.success(st.session_state.save_result)
+            else:
+                st.warning(st.session_state.save_result)
 
-    # 如果音频已经生成，显示预览和下载选项
-    if st.session_state.audio_bytes is not None:
-        st.markdown("---")
-        st.markdown("### Generated Audio Preview")
-        
-        # 显示生成信息
-        if st.session_state.generation_completed:
-            info_col1, info_col2, info_col3 = st.columns(3)
-            with info_col1:
-                st.info(f"**Emotion:** {st.session_state.last_selected_emotion}")
-            with info_col2:
-                st.info(f"**Language:** {st.session_state.last_target_language}")
-            with info_col3:
-                st.info(f"**Text Length:** {len(st.session_state.last_generated_text)} chars")
-        
-        # 音频播放器
-        st.audio(st.session_state.audio_bytes, format="audio/wav")
-        
-        col_download1, col_download2 = st.columns(2)
-        
-        with col_download1:
-            # 方法1：使用系统文件对话框保存（推荐用于打包后的应用）
-            if st.button("Save to File", help="Use file dialog to choose save location"):
-                save_audio_to_file(st.session_state.audio_bytes, st.session_state.last_generated_text)
+        # 如果音频已经生成，显示预览和下载选项
+        if st.session_state.audio_bytes is not None:
+            st.markdown("---")
+            st.markdown("### Generated Audio Preview")
+            
+            # 显示生成信息
+            if st.session_state.generation_completed:
+                info_col1, info_col2, info_col3 = st.columns(3)
+                with info_col1:
+                    st.info(f"**Emotion:** {st.session_state.last_selected_emotion}")
+                with info_col2:
+                    st.info(f"**Language:** {st.session_state.last_target_language}")
+                with info_col3:
+                    st.info(f"**Text Length:** {len(st.session_state.last_generated_text)} chars")
+            
+            # 音频播放器
+            st.audio(st.session_state.audio_bytes, format="audio/wav")
+            
+            col_download1, col_download2 = st.columns(2)
+            
+            with col_download1:
+                # 方法1：使用系统文件对话框保存（推荐用于打包后的应用）
+                if st.button("Save to File", help="Use file dialog to choose save location"):
+                    save_audio_to_file(st.session_state.audio_bytes, st.session_state.last_generated_text)
 
 with tabs[1]:
     # Voice Conversion Module
@@ -886,6 +947,125 @@ with tabs[1]:
     
     if not RVC_AVAILABLE:
         st.error("🚫 Voice Conversion feature is not available")
+        
+        # 初期化VC相关的session state
+        if "vc_audio_bytes" not in st.session_state:
+            st.session_state.vc_audio_bytes = None
+        
+        # Phase 1機能のテスト用：ダミー音声データを生成
+        if st.session_state.vc_audio_bytes is None:
+            st.markdown("---")
+            st.markdown("### Phase 1機能のテスト")
+            st.info("Phase 1機能（Melodyne風音声編集）のUI統合テストを実施するため、ダミー音声データを使用できます。")
+            if st.button("🎵 Phase 1機能をテスト（ダミーデータ使用）", help="Phase 1機能のUI統合テスト用にダミー音声データを生成します"):
+                # ダミー音声データを生成（2秒間のサイン波）
+                import numpy as np
+                sample_rate = 16000
+                duration = 2.0  # 2秒
+                t = np.linspace(0, duration, int(sample_rate * duration))
+                frequency = 440.0  # A4
+                audio_data = np.sin(2 * np.pi * frequency * t).astype(np.float32)
+                
+                # WAVファイルとして保存
+                import io
+                import wave
+                wav_buffer = io.BytesIO()
+                with wave.open(wav_buffer, 'wb') as wav_file:
+                    wav_file.setnchannels(1)
+                    wav_file.setsampwidth(2)  # 16-bit
+                    wav_file.setframerate(sample_rate)
+                    wav_file.writeframes((audio_data * 32767).astype(np.int16).tobytes())
+                
+                st.session_state.vc_audio_bytes = wav_buffer.getvalue()
+                st.session_state.vc_completed = True
+                st.rerun()
+        
+        # Phase 1機能の表示（vc_audio_bytesが存在する場合）
+        if "vc_audio_bytes" in st.session_state and st.session_state.vc_audio_bytes is not None:
+            st.markdown("---")
+            st.markdown("### Converted Audio Preview")
+            st.audio(st.session_state.vc_audio_bytes, format="audio/wav")
+            
+            st.markdown("---")
+            st.markdown("## 🎵 Melodyne風音声編集")
+            
+            try:
+                # Phase 1機能のインポート
+                import sys
+                ui_components_path = os.path.join(current_dir, 'ui_components')
+                if ui_components_path not in sys.path:
+                    sys.path.insert(0, ui_components_path)
+                
+                from note_editor_ui import render_note_editor
+                
+                # infer.modules.vcはrvc_dirから相対パスでインポート
+                vc_modules_path = os.path.join(rvc_dir, 'infer', 'modules', 'vc')
+                if vc_modules_path not in sys.path:
+                    sys.path.insert(0, vc_modules_path)
+                
+                from note_editor import NoteCollection
+                from segmentation import (
+                    detect_time_based_points,
+                    create_notes_from_split_points
+                )
+                import numpy as np
+                import io
+                
+                # Voice Conversion完了後にNoteCollectionを作成
+                if "note_collection" not in st.session_state or st.session_state.get("vc_collection_needs_update", False):
+                    try:
+                        # 音声データを読み込み
+                        audio_bytes = st.session_state.vc_audio_bytes
+                        audio_data, sr = sf.read(io.BytesIO(audio_bytes))
+                        if len(audio_data.shape) > 1:
+                            audio_data = audio_data[:, 0]  # モノラルに変換
+                        
+                        duration = len(audio_data) / sr
+                        total_frames = int(duration * sr / 160)  # window=160
+                        
+                        # ダミーの特徴量データ
+                        pitch = np.random.randint(50, 200, total_frames, dtype=np.int32)
+                        pitchf = np.random.uniform(100, 500, total_frames).astype(np.float32)
+                        feats = np.random.randn(total_frames * 2, 256).astype(np.float32)
+                        rms = np.random.uniform(0.1, 1.0, total_frames).astype(np.float32)
+                        
+                        # 時間軸ベース分割
+                        split_points = detect_time_based_points(duration, 0.1, sr)
+                        
+                        # ノート作成
+                        notes = create_notes_from_split_points(
+                            split_points, pitch, pitchf, feats, rms
+                        )
+                        
+                        # NoteCollection作成
+                        collection = NoteCollection(
+                            audio_file_path="converted.wav",
+                            sample_rate=sr,
+                            total_frames=total_frames,
+                            total_duration=duration,
+                            notes=notes,
+                            split_points=[(t * 0.1, "auto") for t in range(len(split_points))]
+                        )
+                        
+                        st.session_state.note_collection = collection
+                        st.session_state.vc_collection_needs_update = False
+                        st.session_state.vc_completed = True
+                        
+                    except Exception as e:
+                        st.warning(f"ノート作成時にエラーが発生しました: {e}")
+                        st.session_state.note_collection = None
+                
+                # ノート編集UIを表示
+                collection = render_note_editor(st.session_state.get("note_collection"))
+                if collection:
+                    st.session_state.note_collection = collection
+                    
+            except ImportError as e:
+                st.warning(f"Phase 1機能のインポートに失敗しました: {e}")
+            except Exception as e:
+                st.error(f"Phase 1機能の実行中にエラーが発生しました: {e}")
+                import traceback
+                st.code(traceback.format_exc())
         
         # Show detailed error information
         with st.expander("📋 Detailed Error Information", expanded=True):
@@ -1204,6 +1384,92 @@ with tabs[1]:
                     except Exception:
                         pass
                     save_audio_to_file(st.session_state.vc_audio_bytes, input_name)
+            
+            # Phase 1: Melodyne風音声編集機能を統合
+            st.markdown("---")
+            st.markdown("## 🎵 Melodyne風音声編集")
+            
+            try:
+                # Phase 1機能のインポート
+                # ui_componentsは現在のディレクトリから相対パスでインポート
+                import sys
+                ui_components_path = os.path.join(current_dir, 'ui_components')
+                if ui_components_path not in sys.path:
+                    sys.path.insert(0, ui_components_path)
+                
+                from note_editor_ui import render_note_editor
+                
+                # infer.modules.vcはrvc_dirから相対パスでインポート
+                vc_modules_path = os.path.join(rvc_dir, 'infer', 'modules', 'vc')
+                if vc_modules_path not in sys.path:
+                    sys.path.insert(0, vc_modules_path)
+                
+                from note_editor import NoteCollection
+                from segmentation import (
+                    detect_time_based_points,
+                    create_notes_from_split_points
+                )
+                import numpy as np
+                
+                # Voice Conversion完了後にNoteCollectionを作成
+                if "note_collection" not in st.session_state or st.session_state.get("vc_collection_needs_update", False):
+                    # 変換済み音声から特徴量を推定（簡易版）
+                    # 実際の実装では、RVCパイプラインから特徴量を取得する必要がある
+                    try:
+                        # 音声データを読み込み
+                        import io
+                        audio_bytes = st.session_state.vc_audio_bytes
+                        audio_data, sr = sf.read(io.BytesIO(audio_bytes))
+                        if len(audio_data.shape) > 1:
+                            audio_data = audio_data[:, 0]  # モノラルに変換
+                        
+                        duration = len(audio_data) / sr
+                        total_frames = int(duration * sr / 160)  # window=160
+                        
+                        # ダミーの特徴量データ（実際の実装ではRVCパイプラインから取得）
+                        # 簡易的にランダムデータを使用
+                        pitch = np.random.randint(50, 200, total_frames, dtype=np.int32)
+                        pitchf = np.random.uniform(100, 500, total_frames).astype(np.float32)
+                        feats = np.random.randn(total_frames * 2, 256).astype(np.float32)
+                        rms = np.random.uniform(0.1, 1.0, total_frames).astype(np.float32)
+                        
+                        # 時間軸ベース分割
+                        split_points = detect_time_based_points(duration, 0.1, sr)
+                        
+                        # ノート作成
+                        notes = create_notes_from_split_points(
+                            split_points, pitch, pitchf, feats, rms
+                        )
+                        
+                        # NoteCollection作成
+                        collection = NoteCollection(
+                            audio_file_path="converted.wav",
+                            sample_rate=sr,
+                            total_frames=total_frames,
+                            total_duration=duration,
+                            notes=notes,
+                            split_points=[(t * 0.1, "auto") for t in range(len(split_points))]
+                        )
+                        
+                        st.session_state.note_collection = collection
+                        st.session_state.vc_collection_needs_update = False
+                        st.session_state.vc_completed = True
+                        
+                    except Exception as e:
+                        st.warning(f"ノート作成時にエラーが発生しました: {e}")
+                        st.session_state.note_collection = None
+                
+                # ノート編集UIを表示
+                collection = render_note_editor(st.session_state.get("note_collection"))
+                if collection:
+                    st.session_state.note_collection = collection
+                    
+            except ImportError as e:
+                st.warning(f"Phase 1機能のインポートに失敗しました: {e}")
+            except Exception as e:
+                st.error(f"Phase 1機能の実行中にエラーが発生しました: {e}")
+                import traceback
+                st.code(traceback.format_exc())
 
 # 英文小字利用規約（页面最下面）
 st.markdown("---")
