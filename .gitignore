@@ -1,0 +1,8 @@
+# Downloaded model weights (see README setup instructions; never commit)
+GPT-SoVITS/zundamon_GPT-SoVITS
+GPT-SoVITS/GPT_SoVITS/pretrained_models
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/

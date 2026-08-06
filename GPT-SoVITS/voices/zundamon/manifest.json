@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "id": "zundamon",
+  "display_name": "Zundamon",
+  "tts": {
+    "gpt_weights": "../../zundamon_GPT-SoVITS/GPT_weights_v2/zudamon_style_1-e15.ckpt",
+    "sovits_weights": "../../zundamon_GPT-SoVITS/SoVITS_weights_v2/zudamon_style_1_e8_s96.pth",
+    "reference_text": "私はいつもミネラルウォーターを持ち歩いています。",
+    "reference_language": "Japanese",
+    "emotion_presets": [
+      { "label": "Neutral", "audio": "../../reference_audios/01_ref_emoNormal026.wav" },
+      { "label": "Sweet", "audio": "../../reference_audios/02_ref_emoAma026.wav" },
+      { "label": "Snippy", "audio": "../../reference_audios/03_ref_emoTsun026.wav" },
+      { "label": "Sexy", "audio": "../../reference_audios/04_ref_emoSexy026.wav" },
+      { "label": "Whispering", "audio": "../../reference_audios/05_ref_emoSasa026.wav" },
+      { "label": "Murmuring", "audio": "../../reference_audios/06_ref_emoMurmur026.wav" },
+      { "label": "Exhausted", "audio": "../../reference_audios/07_ref_emoHero026.wav" },
+      { "label": "Sobbing", "audio": "../../reference_audios/08_ref_emoSobbing026.wav" }
+    ]
+  },
+  "rvc": {
+    "weights": "../../Retrieval-based-Voice-Conversion-WebUI/assets/weights/train-0814-2.pth",
+    "index": "../../Retrieval-based-Voice-Conversion-WebUI/assets/indices/train-0814-2_IVF256_Flat_nprobe_1_train-0814-2_v2.index"
+  },
+  "ui": {
+    "background_image": "../../imgs/zundamon_img.png",
+    "credit_notice": "If you publish audio content using Zundamon from this software, please display the credit 'VOICEGER:Zundamon' near the content."
+  }
+}

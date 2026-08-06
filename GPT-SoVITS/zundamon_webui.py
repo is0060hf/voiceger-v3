@@ -125,6 +125,16 @@ except ImportError as e:
     get_tts_wav = None
     print(f"TTS modules not available: {e}")
 
+# ====== Voice pack discovery (selectable voices) ======
+from voice_packs import discover_voice_packs, legacy_zundamon_pack
+
+VOICES_DIR = os.path.join(current_dir, 'voices')
+VOICE_PACKS, VOICE_PACK_WARNINGS = discover_voice_packs(VOICES_DIR)
+if not VOICE_PACKS:
+    # Keep the historical Zundamon-only behavior when no packs are installed
+    VOICE_PACKS = [legacy_zundamon_pack(current_dir)]
+VOICE_PACKS_BY_ID = {pack.pack_id: pack for pack in VOICE_PACKS}
+
 # ====== RVC Voice Conversion Related Imports ======
 # Add RVC path
 rvc_dir = os.path.join(current_dir, 'Retrieval-based-Voice-Conversion-WebUI')
@@ -134,9 +144,6 @@ sys.path.insert(0, rvc_dir)
 RVC_AVAILABLE = False
 vc_model = None
 RVC_ERROR_MESSAGE = ""
-RVC_MODEL_PATH = None
-RVC_INDEX_PATH = None
-RVC_INDEX_SELECTION_MESSAGE = ""
 MISSING_DEPENDENCIES = []
 
 # 从 session_state 恢复 RVC 状态，避免重跑后变量回到默认值
@@ -144,9 +151,6 @@ if "RVC_AVAILABLE" in st.session_state:
     RVC_AVAILABLE = st.session_state.RVC_AVAILABLE
     vc_model = st.session_state.get("vc_model")
     RVC_ERROR_MESSAGE = st.session_state.get("RVC_ERROR_MESSAGE", "")
-    RVC_MODEL_PATH = st.session_state.get("RVC_MODEL_PATH")
-    RVC_INDEX_PATH = st.session_state.get("RVC_INDEX_PATH", "")
-    RVC_INDEX_SELECTION_MESSAGE = st.session_state.get("RVC_INDEX_SELECTION_MESSAGE", "")
 
 def ensure_rvc_environment():
     # 加载子模块内的 .env（若可用）
@@ -202,6 +206,11 @@ def pushd(new_dir):
         yield
     finally:
         os.chdir(prev)
+
+# TTSの重み（inference_webuiのモジュールグローバル）とRVCのweight_root環境変数・
+# cwdはプロセス全体で共有されるため、複数セッションが別ボイスで同時実行しても
+# 混線しないよう、モデル切替と推論を直列化する
+_MODEL_LOCK = threading.Lock()
 
 # Ensure HuBERT file is in place before proceeding
 try:
@@ -270,57 +279,31 @@ if "rvc_inited" not in st.session_state:
         import numpy as np
         
         weights_dir = os.path.join(rvc_dir, 'assets', 'weights')
-        indices_dir = os.path.join(rvc_dir, 'assets', 'indices')
-        
+
         available_models = []
-        available_indices = []
-        
+
         if os.path.exists(weights_dir):
             for file in os.listdir(weights_dir):
                 if file.endswith('.pth'):
                     available_models.append(file)
-        
-        if os.path.exists(indices_dir):
-            for file in os.listdir(indices_dir):
-                if file.endswith('.index'):
-                    available_indices.append(file)
-        
-        preferred_model_name = 'train-0814-2.pth'
-        preferred_model_path = os.path.join(weights_dir, preferred_model_name)
 
-        if os.path.exists(preferred_model_path):
-            RVC_MODEL_PATH = preferred_model_path
-        else:
-            if not available_models:
-                raise ImportError("No RVC model files (.pth) found. Please place trained model files in assets/weights/ directory.")
-            RVC_MODEL_PATH = os.path.join(weights_dir, available_models[0])
+        # 各ボイスのモデル/インデックス選択は変換時に選択中のボイスパックから
+        # 解決する。ここでは「RVCモデルが1つも無い」場合のみ機能を無効化する。
+        # Voice packs may provide RVC weights outside assets/weights, so the
+        # legacy directory being empty is only fatal when no pack has one.
+        pack_rvc_available = any(
+            pack.rvc is not None and os.path.isfile(pack.rvc.weights_path)
+            for pack in VOICE_PACKS
+        )
+        if not available_models and not pack_rvc_available:
+            raise ImportError("No RVC model files (.pth) found. Please place trained model files in assets/weights/ directory.")
 
-        DESIRED_V2_INDEX_NAME = 'train-0814-2_IVF256_Flat_nprobe_1_train-0814-2_v2.index'
-        if DESIRED_V2_INDEX_NAME in available_indices:
-            RVC_INDEX_PATH = os.path.join(indices_dir, DESIRED_V2_INDEX_NAME)
-            RVC_INDEX_SELECTION_MESSAGE = f"Using v2 index: {RVC_INDEX_PATH}"
-        else:
-            if available_indices:
-                fallback_name = available_indices[0]
-                RVC_INDEX_PATH = os.path.join(indices_dir, fallback_name)
-                RVC_INDEX_SELECTION_MESSAGE = (
-                    f"v2 index '{DESIRED_V2_INDEX_NAME}' not found. Falling back to: {RVC_INDEX_PATH}"
-                )
-            else:
-                RVC_INDEX_PATH = ""
-                RVC_INDEX_SELECTION_MESSAGE = (
-                    "No index files found. Conversion will run without retrieval index."
-                )
-        
         RVC_AVAILABLE = True
 
         # 同步到 session_state，供后续页面重跑恢复使用
         st.session_state.RVC_AVAILABLE = RVC_AVAILABLE
         st.session_state.vc_model = vc_model
         st.session_state.RVC_ERROR_MESSAGE = RVC_ERROR_MESSAGE
-        st.session_state.RVC_MODEL_PATH = RVC_MODEL_PATH
-        st.session_state.RVC_INDEX_PATH = RVC_INDEX_PATH
-        st.session_state.RVC_INDEX_SELECTION_MESSAGE = RVC_INDEX_SELECTION_MESSAGE
 
         st.session_state.rvc_inited = True
     
@@ -341,11 +324,9 @@ if "rvc_inited" not in st.session_state:
         st.session_state.vc_model = None
         st.session_state.RVC_ERROR_MESSAGE = RVC_ERROR_MESSAGE
 # ====== 背景图片设置 ======
-def set_background_image():
-    """设置背景图片"""
-    background_image_path = os.path.join(current_dir, 'imgs', 'zundamon_img.png')
-    
-    if os.path.exists(background_image_path):
+def set_background_image(background_image_path):
+    """设置背景图片（选択中のボイスパックの画像。無ければ無地にフォールバック）"""
+    if background_image_path and os.path.exists(background_image_path):
         try:
             # 读取背景图片并转换为base64
             with open(background_image_path, "rb") as image_file:
@@ -467,9 +448,7 @@ OUTPUT_DIR = os.path.join(WORK_DIR, 'output')
 CACHE_DIR = os.path.join(WORK_DIR, 'cache')
 
 # 模型文件路径保持从安装目录读取（只读）
-# Zundamonモデルはzundamon_GPT-SoVITSディレクトリ内にある
-GPT_MODEL_PATH = os.path.join(current_dir, 'zundamon_GPT-SoVITS', 'GPT_weights_v2', 'zudamon_style_1-e15.ckpt')
-SOVITS_MODEL_PATH = os.path.join(current_dir, 'zundamon_GPT-SoVITS', 'SoVITS_weights_v2', 'zudamon_style_1_e8_s96.pth')
+# TTS/RVC model paths come from the selected voice pack (see voice_packs.py)
 
 @contextmanager
 def safe_temp_file(suffix="", content="", encoding='utf-8'):
@@ -604,29 +583,30 @@ def synthesize(GPT_model_path, SoVITS_model_path, ref_audio_path, ref_text_path,
         target_text = file.read()
 
     # Change model weights & generate audio under patched MHA
-    if AR_MODULES_AVAILABLE:
-        with MhaPatched():
+    with _MODEL_LOCK:
+        if AR_MODULES_AVAILABLE:
+            with MhaPatched():
+                change_gpt_weights(gpt_path=GPT_model_path)
+                change_sovits_weights(sovits_path=SoVITS_model_path)
+                result_list = list(get_tts_wav(
+                    ref_wav_path=ref_audio_path,
+                    prompt_text=ref_text,
+                    prompt_language=ref_language,
+                    text=target_text,
+                    text_language=target_language,
+                    top_p=1, temperature=1
+                ))
+        else:
             change_gpt_weights(gpt_path=GPT_model_path)
-            change_sovits_weights(sovits_path=SOVITS_MODEL_PATH)
+            change_sovits_weights(sovits_path=SoVITS_model_path)
             result_list = list(get_tts_wav(
-                ref_wav_path=ref_audio_path, 
-                prompt_text=ref_text, 
-                prompt_language=ref_language, 
-                text=target_text, 
-                text_language=target_language, 
+                ref_wav_path=ref_audio_path,
+                prompt_text=ref_text,
+                prompt_language=ref_language,
+                text=target_text,
+                text_language=target_language,
                 top_p=1, temperature=1
             ))
-    else:
-        change_gpt_weights(gpt_path=GPT_model_path)
-        change_sovits_weights(sovits_path=SOVITS_MODEL_PATH)
-        result_list = list(get_tts_wav(
-            ref_wav_path=ref_audio_path, 
-            prompt_text=ref_text, 
-            prompt_language=ref_language, 
-            text=target_text, 
-            text_language=target_language, 
-            top_p=1, temperature=1
-        ))
 
     if result_list:
         last_sampling_rate, last_audio_data = result_list[-1]
@@ -726,7 +706,63 @@ st.markdown(
     unsafe_allow_html=True
 )
 
-set_background_image()
+# ====== Voice selection (voice packs) ======
+def _reset_voice_scoped_state():
+    # Generated audio, emotion labels, and conversion results belong to the
+    # previous voice; reset them so the previews cannot be mistaken for the
+    # newly selected voice (REQ-E-102).
+    st.session_state.audio_bytes = None
+    st.session_state.generation_completed = False
+    st.session_state.show_success_message = False
+    st.session_state.last_selected_emotion = ""
+    st.session_state.vc_audio_bytes = None
+    st.session_state.vc_result_message = ""
+    st.session_state.note_collection = None
+    st.session_state.vc_collection_needs_update = True
+
+_voice_ids = [pack.pack_id for pack in VOICE_PACKS]
+if "selected_voice_id" not in st.session_state:
+    st.session_state.selected_voice_id = _voice_ids[0]
+elif st.session_state.selected_voice_id not in VOICE_PACKS_BY_ID:
+    # The selected pack disappeared (manifest removed/broken while running);
+    # fall back to the first pack and drop the old voice's results too.
+    st.session_state.selected_voice_id = _voice_ids[0]
+    _reset_voice_scoped_state()
+
+# Seed the widget state instead of passing `index`: widget parameters are part
+# of the element ID hash even with a key, so a changing `index` would change
+# the widget identity and silently drop the next selection after a switch.
+if st.session_state.get("voice_selector") not in _voice_ids:
+    st.session_state.voice_selector = st.session_state.selected_voice_id
+
+if len(VOICE_PACKS) > 1:
+    _selected_voice_id = st.selectbox(
+        "Voice",
+        _voice_ids,
+        key="voice_selector",
+        format_func=lambda vid: VOICE_PACKS_BY_ID[vid].display_name,
+        help="Select the voice model set (TTS weights, reference audios, and optional RVC model).",
+    )
+else:
+    _selected_voice_id = _voice_ids[0]
+
+if _selected_voice_id != st.session_state.selected_voice_id:
+    st.session_state.selected_voice_id = _selected_voice_id
+    _reset_voice_scoped_state()
+
+ACTIVE_PACK = VOICE_PACKS_BY_ID[st.session_state.selected_voice_id]
+
+for _pack_warning in VOICE_PACK_WARNINGS:
+    st.warning(f"Voice pack warning: {_pack_warning}")
+
+_missing_pack_files = ACTIVE_PACK.missing_files()
+if _missing_pack_files:
+    st.warning(
+        f"⚠️ Some model files for voice '{ACTIVE_PACK.display_name}' are missing:\n\n"
+        + "\n".join(f"- `{path}`" for path in _missing_pack_files)
+    )
+
+set_background_image(ACTIVE_PACK.ui.background_image_path)
 
 # 初始化 session_state 变量
 if "audio_bytes" not in st.session_state:
@@ -755,6 +791,8 @@ with tabs[0]:
     if not TTS_AVAILABLE:
         st.warning("⚠️ TTS機能は現在利用できません。必要な依存関係がインストールされていません。")
         st.info("Phase 1機能（Melodyne風音声編集）のテストは「Voice Conversion」タブで実施してください。")
+    elif ACTIVE_PACK.tts is None:
+        st.warning(f"⚠️ Voice '{ACTIVE_PACK.display_name}' does not include a TTS model. Select another voice to generate speech.")
     else:
         st.markdown("<h1 style='text-align: center;'>Voiceger</h1>", unsafe_allow_html=True)
         st.markdown("<hr>", unsafe_allow_html=True)
@@ -780,14 +818,8 @@ with tabs[0]:
             st.markdown("### Step1 Select Emotion")
 
             PRESET_REF_AUDIOS = {
-                "Neutral": "reference_audios/01_ref_emoNormal026.wav",
-                "Sweet": "reference_audios/02_ref_emoAma026.wav",
-                "Snippy": "reference_audios/03_ref_emoTsun026.wav",
-                "Sexy": "reference_audios/04_ref_emoSexy026.wav",
-                "Whispering": "reference_audios/05_ref_emoSasa026.wav",
-                "Murmuring": "reference_audios/06_ref_emoMurmur026.wav",
-                "Exhausted": "reference_audios/07_ref_emoHero026.wav",
-                "Sobbing": "reference_audios/08_ref_emoSobbing026.wav"
+                preset.label: preset.audio_path
+                for preset in ACTIVE_PACK.tts.emotion_presets
             }
 
             # 如果已经生成过音频，使用之前的选择作为默认值
@@ -802,11 +834,11 @@ with tabs[0]:
                                             list(PRESET_REF_AUDIOS.keys()),
                                             index=default_emotion_index)
             
-            # 确保参考音频路径是相对于安装目录的
-            ref_audio_path = os.path.join(current_dir, PRESET_REF_AUDIOS[selected_emotion])
+            # 参考音频路径は選択中ボイスパックの絶対パス
+            ref_audio_path = PRESET_REF_AUDIOS[selected_emotion]
 
             # Reference Text
-            ref_text_input = "私はいつもミネラルウォーターを持ち歩いています。"
+            ref_text_input = ACTIVE_PACK.tts.reference_text
             st.markdown("#### Reference Text")
             st.text_input("Reference Text", value=ref_text_input, disabled=True, label_visibility="collapsed")
 
@@ -834,9 +866,12 @@ with tabs[0]:
                 except ValueError:
                     default_language_index = 0
 
-            target_language = st.selectbox("Target Language", 
+            # 安定した key でウィジェットIDを固定し、ボイス切替時に選択が
+            # 巻き添えで初期化されないようにする
+            target_language = st.selectbox("Target Language",
                                            language_options,
-                                           index=default_language_index)
+                                           index=default_language_index,
+                                           key="tts_target_language")
 
             # 目标文本输入
             default_text = "Please enter the text content to generate speech"
@@ -845,7 +880,8 @@ with tabs[0]:
 
             target_text_input = st.text_area("Enter the text you want the voice to say:",
                                             value=default_text,
-                                            height=118)
+                                            height=118,
+                                            key="tts_target_text")
 
             # 生成按钮
             st.markdown("<div style='text-align: right;'>", unsafe_allow_html=True)
@@ -860,20 +896,20 @@ with tabs[0]:
             st.session_state.save_result = ""
             
             try:
-                # 固定的参考文本
-                ref_text_input = "私はいつもミネラルウォーターを持ち歩いています。"
-                ref_language = "Japanese"
+                # 参考文本/言語は選択中ボイスパックから取得
+                ref_text_input = ACTIVE_PACK.tts.reference_text
+                ref_language = ACTIVE_PACK.tts.reference_language
 
                 # 使用作业目录创建临时文件
                 with safe_temp_file(suffix=".txt", content=ref_text_input) as tmp_ref_text_path, \
                      safe_temp_file(suffix=".txt", content=target_text_input) as tmp_target_text_path, \
                      safe_temp_dir() as tmp_output_dir:
-                    
+
                     # 推理调用
                     output_wav_path = synthesize(
-                        GPT_MODEL_PATH, SOVITS_MODEL_PATH, ref_audio_path, 
+                        ACTIVE_PACK.tts.gpt_weights_path, ACTIVE_PACK.tts.sovits_weights_path, ref_audio_path,
                         tmp_ref_text_path, ref_language,
-                        tmp_target_text_path, target_language, 
+                        tmp_target_text_path, target_language,
                         tmp_output_dir
                     )
                     
@@ -1150,7 +1186,20 @@ with tabs[1]:
         if "vc_result_message" not in st.session_state:
             st.session_state.vc_result_message = ""
         
-        st.markdown("Upload an audio file and convert it to Zundamon's voice using Voice Conversion technology.")
+        # Resolve the RVC model for the currently selected voice pack. There is
+        # deliberately no fallback to another voice's model: converting with a
+        # different voice than the one selected would be misleading.
+        if ACTIVE_PACK.rvc is not None and os.path.isfile(ACTIVE_PACK.rvc.weights_path):
+            active_rvc_weights_path = ACTIVE_PACK.rvc.weights_path
+            if ACTIVE_PACK.rvc.index_path and os.path.isfile(ACTIVE_PACK.rvc.index_path):
+                active_rvc_index_path = ACTIVE_PACK.rvc.index_path
+            else:
+                active_rvc_index_path = ""
+        else:
+            active_rvc_weights_path = ""
+            active_rvc_index_path = ""
+
+        st.markdown(f"Upload an audio file and convert it to {ACTIVE_PACK.display_name}'s voice using Voice Conversion technology.")
         
         # 音频文件上传
         col1, col2 = st.columns(2)
@@ -1160,7 +1209,10 @@ with tabs[1]:
             uploaded_file = st.file_uploader(
                 "Choose an audio file (Filenames must not contain Chinese, Japanese, or Korean characters.)",
                 type=['wav', 'mp3', 'flac', 'm4a'],
-                help="Upload the audio file you want to convert to Zundamon's voice"
+                # NOTE: keep this help text static — widget parameters are part
+                # of the auto-generated element ID, so embedding the voice name
+                # here would discard the uploaded file on every voice switch
+                help="Upload the audio file you want to convert to the selected voice"
             )
             st.markdown('<span style="color:red">Note: English file name only.</span>', unsafe_allow_html=True)
             
@@ -1241,21 +1293,29 @@ with tabs[1]:
                 help="Ratio for feature searching in the index. Higher values use more index features."
             )
             
-            # 显示当前索引选择状态（优先 v2，回退时给出警告）
-            try:
-                if RVC_INDEX_SELECTION_MESSAGE:
-                    if "not found" in RVC_INDEX_SELECTION_MESSAGE or "No index files" in RVC_INDEX_SELECTION_MESSAGE:
-                        st.warning(RVC_INDEX_SELECTION_MESSAGE)
-                    else:
-                        # 不显示“Using v2 index: ...”的信息提示
-                        pass
-            except Exception:
-                pass
+            # 显示当前索引选择状态（回退时给出警告）
+            if active_rvc_weights_path and not active_rvc_index_path:
+                st.warning("No retrieval index found for this voice. Conversion will run without a retrieval index.")
 
             # 模型就绪提示（移除自动加载，改为在点击转换时惰性加载）
-            sid_name = os.path.basename(RVC_MODEL_PATH) if RVC_MODEL_PATH else ""
-            if not sid_name:
-                st.error("No RVC model found in assets/weights. Please add a .pth model and restart.")
+            if ACTIVE_PACK.rvc is None:
+                st.info(f"Voice Conversion is not included in the '{ACTIVE_PACK.display_name}' voice pack.")
+            elif not active_rvc_weights_path:
+                st.error(f"RVC model file not found: {ACTIVE_PACK.rvc.weights_path}")
+                # 移行支援: 旧実装は assets/weights の任意の .pth へ自動フォール
+                # バックしていた。声の取り違えを防ぐため自動採用はせず、候補の
+                # 提示に留める（manifest の rvc.weights を書き換えてもらう）
+                _rvc_weights_dir = os.path.dirname(ACTIVE_PACK.rvc.weights_path)
+                if os.path.isdir(_rvc_weights_dir):
+                    _other_pth_files = sorted(
+                        f for f in os.listdir(_rvc_weights_dir) if f.endswith('.pth')
+                    )
+                    if _other_pth_files:
+                        st.info(
+                            "Other model files were found in the same directory: "
+                            + ", ".join(_other_pth_files)
+                            + ". To use one of them, edit `rvc.weights` in the voice pack manifest."
+                        )
             else:
                 st.caption("The above parameters are recommended to be used with default values.")
         
@@ -1264,51 +1324,61 @@ with tabs[1]:
         col_convert, col_status = st.columns([1, 2])
         
         with col_convert:
-            if st.button("🎵 Convert Voice", disabled=st.session_state.vc_processing):
+            # RVC 不可のパック選択中は変換を無効化する（REQ-N-104）。
+            # 理由は Step 2 側の st.info / st.error で表示済み
+            if st.button(
+                "🎵 Convert Voice",
+                disabled=st.session_state.vc_processing or not active_rvc_weights_path,
+            ):
                 if uploaded_file is None:
                     st.error("Please upload an audio file first.")
                 elif st.session_state.get("vc_invalid_filename"):
                     st.error("Cannot upload files with filenames containing CJK characters. Please rename and try again.")
+                elif not active_rvc_weights_path:
+                    st.error("No RVC model is available for the selected voice. Please add the model files and restart.")
                 else:
                     st.session_state.vc_processing = True
                     st.session_state.vc_result_message = ""
-                
+
                     try:
-                        with st.spinner("Converting voice... This may take a few minutes."):
-                            sid_name = os.path.basename(RVC_MODEL_PATH) if RVC_MODEL_PATH else ""
-                            if getattr(vc_model, "net_g", None) is None:
-                                if not sid_name:
-                                    st.error("No RVC model found in assets/weights. Please add a .pth model and restart.")
-                                    raise RuntimeError("RVC model not loaded")
-                                # 在加载 RVC 前禁用猴子补丁
-                                disable_mha_patch()
-                                ensure_hubert_asset()
-                                os.environ["weight_root"] = os.path.join(rvc_dir, "assets", "weights")
-                                os.environ["index_root"] = os.path.join(rvc_dir, "assets", "indices")
-                                os.environ["outside_index_root"] = os.path.join(rvc_dir, "assets", "indices")
-                                with pushd(rvc_dir):
-                                    vc_model.get_vc(sid_name)
+                        with _MODEL_LOCK:
+                            with st.spinner("Converting voice... This may take a few minutes."):
+                                # 未ロード時に加え、別ボイスのモデルがロード済みの場合も再ロードする
+                                if (
+                                    getattr(vc_model, "net_g", None) is None
+                                    or st.session_state.get("rvc_loaded_weights") != active_rvc_weights_path
+                                ):
+                                    # 在加载 RVC 前禁用猴子补丁
+                                    disable_mha_patch()
+                                    ensure_hubert_asset()
+                                    # get_vc は weight_root/<basename> でモデルを解決する
+                                    os.environ["weight_root"] = os.path.dirname(active_rvc_weights_path)
+                                    os.environ["index_root"] = os.path.join(rvc_dir, "assets", "indices")
+                                    os.environ["outside_index_root"] = os.path.join(rvc_dir, "assets", "indices")
+                                    with pushd(rvc_dir):
+                                        vc_model.get_vc(os.path.basename(active_rvc_weights_path))
+                                    st.session_state.rvc_loaded_weights = active_rvc_weights_path
 
-                        # 根据原始 web.py 默认行为，使用说话人ID=0
-                        sid_index = 0
+                            # 根据原始 web.py 默认行为，使用说话人ID=0
+                            sid_index = 0
 
-                        # 在执行 RVC 推理前再次确保禁用补丁
-                        disable_mha_patch()
-                        with pushd(rvc_dir):
-                            ret = vc_model.vc_single(
-                                sid=sid_index,
-                                input_audio_path=input_audio_path,
-                                f0_up_key=f0_up_key,
-                                f0_file=None,
-                                f0_method=f0_method,
-                                file_index=RVC_INDEX_PATH,
-                                file_index2=RVC_INDEX_PATH,
-                                index_rate=index_rate,
-                                filter_radius=filter_radius,
-                                resample_sr=resample_sr,
-                                rms_mix_rate=rms_mix_rate,
-                                protect=protect,
-                            )
+                            # 在执行 RVC 推理前再次确保禁用补丁
+                            disable_mha_patch()
+                            with pushd(rvc_dir):
+                                ret = vc_model.vc_single(
+                                    sid=sid_index,
+                                    input_audio_path=input_audio_path,
+                                    f0_up_key=f0_up_key,
+                                    f0_file=None,
+                                    f0_method=f0_method,
+                                    file_index=active_rvc_index_path,
+                                    file_index2=active_rvc_index_path,
+                                    index_rate=index_rate,
+                                    filter_radius=filter_radius,
+                                    resample_sr=resample_sr,
+                                    rms_mix_rate=rms_mix_rate,
+                                    protect=protect,
+                                )
 
                         # 兼容 2/3 返回值
                         if isinstance(ret, tuple):
@@ -1473,9 +1543,13 @@ with tabs[1]:
 
 # 英文小字利用規約（页面最下面）
 st.markdown("---")
+_credit_notice = ACTIVE_PACK.ui.credit_notice or (
+    f"Please check and follow the license terms of the selected voice ('{ACTIVE_PACK.display_name}') "
+    "before publishing audio content generated with this software."
+)
 st.markdown(
     "<p style='font-size:0.75rem; color:gray;'>"
-    "<strong>Terms of Use:</strong> If you publish audio content using Zundamon from this software, please display the credit 'VOICEGER:Zundamon' near the content."
+    f"<strong>Terms of Use:</strong> {_credit_notice}"
     "</p>",
     unsafe_allow_html=True
 )
