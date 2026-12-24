@@ -2,6 +2,10 @@
 GPT-SoVITS/zundamon_GPT-SoVITS
 GPT-SoVITS/GPT_SoVITS/pretrained_models
 
+# Local virtual environments (scripts/setup_macos.py creates ./venv)
+venv/
+.venv/
+
 # Python
 __pycache__/
 *.pyc
